@@ -1,0 +1,346 @@
+import 'package:flutter/material.dart';
+import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'dart:typed_data';
+import 'dart:collection';
+import 'dart:async';
+
+void main() {
+  runApp(const MyApp());
+}
+
+// ------------------------ APP PRINCIPAL ------------------------
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'ECG Monitor',
+      theme: ThemeData.dark(),
+      debugShowCheckedModeBanner: false,
+      initialRoute: '/',
+      routes: {
+        '/': (context) => const HomeScreen(),
+        '/monitoramento': (context) =>
+        const MonitoramentoScreen(title: 'Monitoramento'),
+      },
+    );
+  }
+}
+
+// ------------------------ TELA INICIAL ------------------------
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  String _statusBluetooth = "Aguardando ação";
+  bool _isLoading = false;
+
+  void _localizarBluetooth() async {
+    setState(() {
+      _statusBluetooth = "Iniciando scan...";
+      _isLoading = true;
+    });
+
+    FlutterBluePlus.startScan(timeout: const Duration(seconds: 5));
+    bool deviceFound = false;
+
+    FlutterBluePlus.scanResults.listen((results) async {
+      for (ScanResult r in results) {
+        if (r.device.name.contains("ECG_ESP32")) {
+          deviceFound = true;
+          FlutterBluePlus.stopScan();
+
+          setState(() {
+            _statusBluetooth = "Dispositivo encontrado! Conectando...";
+          });
+
+          try {
+            await r.device.connect();
+            setState(() {
+              _statusBluetooth = "Conectado ao ECG!";
+              _isLoading = false;
+            });
+          } catch (e) {
+            setState(() {
+              _statusBluetooth = "Erro ao conectar: $e";
+              _isLoading = false;
+            });
+          }
+          break;
+        }
+      }
+
+      if (!deviceFound) {
+        Future.delayed(const Duration(seconds: 5), () {
+          setState(() {
+            _statusBluetooth = "Dispositivo não encontrado.";
+            _isLoading = false;
+          });
+        });
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.monitor_heart, size: 100, color: Colors.green),
+            const SizedBox(height: 20),
+            const Text(
+              'Monitoramento de ECG',
+              style: TextStyle(fontSize: 22, color: Colors.green),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 40),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red,
+                padding:
+                const EdgeInsets.symmetric(horizontal: 40, vertical: 15),
+              ),
+              onPressed: () {
+                Navigator.pushReplacementNamed(context, '/monitoramento');
+              },
+              child: const Text(
+                'Iniciar',
+                style: TextStyle(fontSize: 20, color: Colors.white),
+              ),
+            ),
+            const SizedBox(height: 20),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green,
+                padding:
+                const EdgeInsets.symmetric(horizontal: 30, vertical: 12),
+              ),
+              onPressed: _localizarBluetooth,
+              child: const Text(
+                'Localizar ECG via Bluetooth',
+                style: TextStyle(fontSize: 16, color: Colors.white),
+              ),
+            ),
+            const SizedBox(height: 10),
+            if (_isLoading) const CircularProgressIndicator(color: Colors.green),
+            const SizedBox(height: 10),
+            Text(
+              _statusBluetooth,
+              style: const TextStyle(fontSize: 16, color: Colors.white70),
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------ MONITORAMENTO VIA BLE ------------------------
+class MonitoramentoScreen extends StatefulWidget {
+  const MonitoramentoScreen({super.key, required this.title});
+  final String title;
+
+  @override
+  State<MonitoramentoScreen> createState() => _MonitoramentoScreenState();
+}
+
+class _MonitoramentoScreenState extends State<MonitoramentoScreen> {
+  final ListQueue<FlSpot> amplitudesQueue = ListQueue();
+  final double windowSeconds = 2.0;
+
+  BluetoothDevice? _device;
+  BluetoothCharacteristic? _characteristic;
+
+  double lastTime = 0.0;
+  final double samplePeriod = 0.00116; // 1160 us
+  Timer? _updateTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _initBluetooth();
+
+    _updateTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  Future<void> _initBluetooth() async {
+    FlutterBluePlus.startScan(timeout: const Duration(seconds: 5));
+
+    FlutterBluePlus.scanResults.listen((results) async {
+      for (ScanResult r in results) {
+        if (r.device.name.contains("ECG_ESP32")) {
+          FlutterBluePlus.stopScan();
+          _device = r.device;
+
+          try {
+            await _device!.connect();
+          } catch (e) {
+            print("Erro ao conectar: $e");
+          }
+
+          List<BluetoothService> services = await _device!.discoverServices();
+          for (var s in services) {
+            for (var c in s.characteristics) {
+              if (c.properties.notify) {
+                _characteristic = c;
+                await c.setNotifyValue(true);
+
+                c.onValueReceived.listen((value) {
+                  for (int i = 0; i + 1 < value.length; i += 2) {
+                    final bytes = Uint8List.fromList(value.sublist(i, i + 2));
+                    final byteData = ByteData.sublistView(bytes);
+                    int rawSample = byteData.getInt16(0, Endian.little);
+                    double volts = (rawSample / 32767.0) * 4.096;
+
+                    lastTime += samplePeriod;
+                    double relativeTime = lastTime % windowSeconds;
+
+                    amplitudesQueue.addLast(FlSpot(relativeTime, volts));
+
+                    while (amplitudesQueue.isNotEmpty &&
+                        amplitudesQueue.first.x > relativeTime) {
+                      amplitudesQueue.removeFirst();
+                    }
+
+                    while (amplitudesQueue.length > 2000) {
+                      amplitudesQueue.removeFirst();
+                    }
+                  }
+                });
+
+                break;
+              }
+            }
+          }
+          break;
+        }
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _updateTimer?.cancel();
+    _device?.disconnect();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final List<FlSpot> amplitudes = amplitudesQueue.toList();
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.title),
+        backgroundColor: Colors.black87,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: () {
+              _device?.disconnect();
+              Navigator.pushReplacementNamed(context, '/');
+            },
+          )
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          children: [
+            // Gráfico ECG
+            SizedBox(
+              height: 200,
+              child: amplitudes.isEmpty
+                  ? const Center(child: Text("Aguardando sinal do ECG..."))
+                  : Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.black,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.green, width: 2),
+                ),
+                width: MediaQuery.of(context).size.width * 0.9,
+                child: LineChart(
+                  LineChartData(
+                    minX: 0,
+                    maxX: windowSeconds,
+                    minY: -1.0,
+                    maxY: 3.0,
+                    gridData: FlGridData(
+                      show: true,
+                      drawVerticalLine: true,
+                      drawHorizontalLine: true,
+                      verticalInterval: 0.2,
+                      horizontalInterval: 0.5,
+                      getDrawingHorizontalLine: (value) => FlLine(
+                          color: Colors.green.withOpacity(0.3),
+                          strokeWidth: 0.5),
+                      getDrawingVerticalLine: (value) => FlLine(
+                          color: Colors.green.withOpacity(0.3),
+                          strokeWidth: 0.5),
+                    ),
+                    titlesData: FlTitlesData(
+                      bottomTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          reservedSize: 22,
+                          interval: 0.5,
+                          getTitlesWidget: (value, meta) => Text(
+                            "${value.toStringAsFixed(1)}s",
+                            style: const TextStyle(
+                                color: Colors.green, fontSize: 12),
+                          ),
+                        ),
+                      ),
+                      leftTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          reservedSize: 28,
+                          interval: 1.0,
+                          getTitlesWidget: (value, meta) => Text(
+                            "${value.toStringAsFixed(1)}V",
+                            style: const TextStyle(
+                                color: Colors.green, fontSize: 12),
+                          ),
+                        ),
+                      ),
+                      rightTitles:
+                      AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                      topTitles:
+                      AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                    ),
+                    borderData: FlBorderData(
+                        show: true,
+                        border: Border.all(color: Colors.green, width: 1)),
+                    lineBarsData: [
+                      LineChartBarData(
+                        spots: amplitudes,
+                        isCurved: false,
+                        color: Colors.greenAccent,
+                        barWidth: 2,
+                        dotData: FlDotData(show: false),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
